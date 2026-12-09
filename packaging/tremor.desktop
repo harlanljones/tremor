@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Tremor
+Comment=Live USGS earthquake dashboard
+Exec=tremor
+Icon=tremor
+Terminal=false
+Categories=Science;
+StartupWMClass=tremor

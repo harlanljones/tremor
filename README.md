@@ -1,5 +1,7 @@
 # Tremor
 
+[![CI](https://github.com/harlanljones/tremor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/harlanljones/tremor/actions/workflows/ci.yml)
+
 A native earthquake dashboard for Linux, written in Rust with GPUI. It reads the
 public USGS earthquake feeds and shows the last 24 hours, 7 days or 30 days.
 
@@ -36,6 +38,14 @@ The gauge is the rank of the last 24 hours of M4.5+ events against earlier days 
 It is not a forecast. The app never reads the feed's tsunami flag.
 
 ## Run
+
+### From a release
+
+Each [release](https://github.com/harlanljones/tremor/releases) has an archive for x86-64
+Linux, built on Ubuntu 24.04, with a SHA-256 checksum beside it. Unpack it and run the
+`tremor` binary. The archive also holds a `.desktop` file and an icon for your launcher.
+
+### From source
 
 You need a recent Rust toolchain (edition 2024) and a Wayland or X11 desktop with Vulkan.
 
@@ -98,7 +108,8 @@ and the rasterisers at display scales 1.0, 1.25, 1.875 and 2.0.
 
 Tremor is a personal project at version 0.1. It was built and checked on one machine:
 Arch Linux with Hyprland on Wayland, at display scales 1.25 and 1.875. Other desktops and
-operating systems are untested. There is no packaged release; build it from source.
+operating systems are untested. The release binary is built in CI and checked only with
+the `--dump` mode there; it has not been run on a desktop other than the author's.
 
 ## Data and assets
 
