@@ -27,7 +27,7 @@ const FRESH_MS: i64 = 3 * 60_000;
 
 gpui_kit::actions!(
     tremor,
-    [PeriodDay, PeriodWeek, PeriodMonth, Refresh, ToggleTheme, FocusSearch, SelectPrev, SelectNext, OpenSelected, Cancel]
+    [PeriodDay, PeriodWeek, PeriodMonth, Refresh, ToggleTheme, FocusSearch, SelectPrev, SelectNext, OpenSelected, OpenMenu, Cancel]
 );
 
 const KEY_CTX: &str = "Dashboard";
@@ -48,6 +48,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", SelectNext, nav),
         KeyBinding::new("j", SelectNext, nav),
         KeyBinding::new("enter", OpenSelected, nav),
+        KeyBinding::new("m", OpenMenu, nav),
         // No "!Input": the search field lets Escape propagate, so this also runs from inside it.
         KeyBinding::new("escape", Cancel, Some(KEY_CTX)),
     ]);
@@ -81,6 +82,10 @@ pub struct Dashboard {
     area_sprite: Sprite,
     /// Open row menu: event id and the window point it hangs from.
     menu: Option<(String, Point<Pixels>)>,
+    /// Menu item under the keyboard cursor, if the keyboard is driving the menu.
+    menu_ix: Option<usize>,
+    /// Bottom-right corner of the selected row's "···" button in the last painted frame.
+    menu_anchor: std::rc::Rc<std::cell::Cell<Option<Point<Pixels>>>>,
     /// The menu that an outside press just closed, so a click on its own "···" does not reopen it.
     menu_closed: Option<(String, Instant)>,
     /// Hovered bucket of the event-rate chart and of the M4.5+ bars.
@@ -160,6 +165,8 @@ impl Dashboard {
             map_sprite: Sprite::default(),
             area_sprite: Sprite::default(),
             menu: None,
+            menu_ix: None,
+            menu_anchor: Default::default(),
             menu_closed: None,
             hover_rate: None,
             hover_bar: None,
@@ -425,6 +432,68 @@ impl Dashboard {
             .is_some_and(|(closed, when)| closed == id && when.elapsed() < Duration::from_millis(500));
         let open_here = self.menu.as_ref().is_some_and(|(open, _)| *open == id);
         self.menu = if just_closed || open_here { None } else { Some((id, at)) };
+        self.menu_ix = None;
+        cx.notify();
+    }
+
+    /// "m": open the menu of the selected row from the keyboard. If the row is scrolled out
+    /// of view there is no button to hang the menu from, so bring it back and try again.
+    fn open_menu_kbd(&mut self, tries: u8, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else { return };
+        let rows = &self.snap.rows;
+        let Some(ix) = rows.iter().position(|&qi| self.quakes.get(qi).is_some_and(|q| q.id == id)) else { return };
+        if let Some(at) = self.menu_anchor.get() {
+            self.menu = Some((id, at));
+            self.menu_ix = Some(0);
+            if !self.menu_enabled(0) {
+                self.menu_step(1, cx);
+            }
+        } else if tries > 0 {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+            cx.on_next_frame(window, move |d, window, cx| d.open_menu_kbd(tries - 1, window, cx));
+        }
+        cx.notify();
+    }
+
+    const MENU_ITEMS: usize = 3;
+
+    fn menu_enabled(&self, ix: usize) -> bool {
+        let has_url = self.menu.as_ref().and_then(|(id, _)| self.quake(id)).is_some_and(|q| q.url.is_some());
+        ix != 0 || has_url
+    }
+
+    /// Move the keyboard cursor in the open menu, skipping disabled items and wrapping.
+    fn menu_step(&mut self, step: isize, cx: &mut Context<Self>) {
+        let n = Self::MENU_ITEMS as isize;
+        let mut ix = match self.menu_ix {
+            Some(ix) => ix as isize,
+            None if step > 0 => -1,
+            None => n,
+        };
+        for _ in 0..n {
+            ix = (ix + step).rem_euclid(n);
+            if self.menu_enabled(ix as usize) {
+                self.menu_ix = Some(ix as usize);
+                break;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Run a menu item and close the menu.
+    fn menu_activate(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some((id, _)) = self.menu.clone() else { return };
+        let Some(q) = self.quake(&id) else { return };
+        match ix {
+            0 => match &q.url {
+                Some(url) => cx.open_url(url),
+                None => return,
+            },
+            1 => cx.write_to_clipboard(ClipboardItem::new_string(agg::coord_text(q.lat, q.lon))),
+            _ => self.selected = Some(id),
+        }
+        self.menu = None;
+        self.menu_ix = None;
         cx.notify();
     }
 
@@ -432,9 +501,9 @@ impl Dashboard {
         let t = self.t;
         let (id, pos) = self.menu.clone()?;
         let q = self.quake(&id)?;
-        let url = q.url.clone();
-        let coords = agg::coord_text(q.lat, q.lon);
-        let item = |key: &'static str, text: &'static str, enabled: bool| {
+        let has_url = q.url.is_some();
+        let cursor = self.menu_ix;
+        let item = |ix: usize, key: &'static str, text: &'static str, enabled: bool| {
             div()
                 .id(key)
                 .flex()
@@ -444,7 +513,9 @@ impl Dashboard {
                 .px(px(8.0))
                 .rounded(px(R_CHIP))
                 .child(label(text, if enabled { t.text } else { t.faint }))
+                .when(cursor == Some(ix), |d| d.bg(hex(t.dot_empty)))
                 .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(hex(t.dot_empty))))
+                .on_click(cx.listener(move |d, _, _, cx| d.menu_activate(ix, cx)))
         };
         let menu = div()
             .id("row-menu")
@@ -464,23 +535,9 @@ impl Dashboard {
                     cx.notify();
                 }
             }))
-            .child(item("menu-open", "Open USGS page", url.is_some()).on_click(cx.listener(move |d, _, _, cx| {
-                if let Some(url) = &url {
-                    d.menu = None;
-                    cx.open_url(url);
-                    cx.notify();
-                }
-            })))
-            .child(item("menu-copy", "Copy coordinates", true).on_click(cx.listener(move |d, _, _, cx| {
-                d.menu = None;
-                cx.write_to_clipboard(ClipboardItem::new_string(coords.clone()));
-                cx.notify();
-            })))
-            .child(item("menu-map", "Show on map", true).on_click(cx.listener(move |d, _, _, cx| {
-                d.menu = None;
-                d.selected = Some(id.clone());
-                cx.notify();
-            })));
+            .child(item(0, "menu-open", "Open USGS page", has_url))
+            .child(item(1, "menu-copy", "Copy coordinates", true))
+            .child(item(2, "menu-map", "Show on map", true));
         Some(
             deferred(anchored().position(pos).anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.0)).child(menu))
                 .with_priority(1),
@@ -723,7 +780,8 @@ impl Dashboard {
                     .px(px(8.0))
                     .child(label("/ Search · 1 2 3 Period", t.faint))
                     .child(label("R Refresh · T Theme", t.faint))
-                    .child(label("↑↓ Select · ↵ Open", t.faint)),
+                    .child(label("↑↓ Select · ↵ Open", t.faint))
+                    .child(label("M Row menu", t.faint)),
             )
             // The feed state itself is the pill in the top bar. A fixture has no polls to count.
             .when(!self.fixture, |d| {
@@ -1156,6 +1214,11 @@ impl Dashboard {
                     .when(menu_open, |d| d.bg(hex(t.recessed)))
                     .hover(|d| d.bg(hex(t.recessed)))
                     .child(mono("···", t.muted))
+                    .when(selected, |d| {
+                        // Remember where this button is, so "m" can hang the menu from it.
+                        let anchor = self.menu_anchor.clone();
+                        d.child(canvas(move |b: Bounds<Pixels>, _, _| anchor.set(Some(b.bottom_right())), |_, _, _, _| {}).absolute().size_full())
+                    })
                     .on_click(cx.listener(move |d, ev: &ClickEvent, _, cx| {
                         // Do not also select the row.
                         cx.stop_propagation();
@@ -1446,6 +1509,8 @@ impl Render for Dashboard {
         let t = self.t;
         let viewport = window.viewport_size();
         self.compact = f32::from(viewport.width) < 1360.0;
+        // Set again by the selected row's button if it is painted this frame.
+        self.menu_anchor.set(None);
         self.chart_h = (336.0 - (920.0 - f32::from(viewport.height)) * 0.5).clamp(256.0, 336.0);
         if std::mem::take(&mut self.focus_check) {
             // A filter, a period change or a poll can remove the focused control (a network
@@ -1485,12 +1550,19 @@ impl Render for Dashboard {
             .on_action(cx.listener(|d, _: &Refresh, _, cx| d.refresh(cx)))
             .on_action(cx.listener(|d, _: &ToggleTheme, _, cx| d.toggle_theme(cx)))
             .on_action(cx.listener(|d, _: &FocusSearch, window, cx| d.search.update(cx, |s, cx| s.focus(window, cx))))
-            .on_action(cx.listener(|d, _: &SelectPrev, _, cx| d.select_step(-1, cx)))
-            .on_action(cx.listener(|d, _: &SelectNext, _, cx| d.select_step(1, cx)))
+            .on_action(cx.listener(|d, _: &SelectPrev, _, cx| if d.menu.is_some() { d.menu_step(-1, cx) } else { d.select_step(-1, cx) }))
+            .on_action(cx.listener(|d, _: &SelectNext, _, cx| if d.menu.is_some() { d.menu_step(1, cx) } else { d.select_step(1, cx) }))
             .on_action(cx.listener(|d, _: &OpenSelected, window, cx| {
                 // Enter on a focused button must click that button, not open a row.
-                if d.focus.is_focused(window) { d.open_selected(cx) } else { cx.propagate() }
+                if let (true, Some(ix)) = (d.menu.is_some(), d.menu_ix) {
+                    d.menu_activate(ix, cx)
+                } else if d.focus.is_focused(window) {
+                    d.open_selected(cx)
+                } else {
+                    cx.propagate()
+                }
             }))
+            .on_action(cx.listener(|d, _: &OpenMenu, window, cx| d.open_menu_kbd(2, window, cx)))
             .on_action(cx.listener(|d, _: &Cancel, window, cx| d.cancel(window, cx)))
             .flex()
             .size_full()
