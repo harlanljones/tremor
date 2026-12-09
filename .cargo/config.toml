@@ -1,0 +1,5 @@
+# ~/.local/bin/as (afterspin) shadows the GNU assembler on PATH.
+# -B makes gcc look for as/ld in /usr/bin first, so C build scripts work.
+[env]
+CFLAGS = "-B/usr/bin"
+CXXFLAGS = "-B/usr/bin"
