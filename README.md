@@ -111,6 +111,8 @@ Arch Linux with Hyprland on Wayland, at display scales 1.25 and 1.875. Other des
 operating systems are untested. The release binary is built in CI and checked only with
 the `--dump` mode there; it has not been run on a desktop other than the author's.
 
+Changes in each version are listed in the [changelog](CHANGELOG.md).
+
 ## Data and assets
 
 - Earthquake data: [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson.php), public domain.
