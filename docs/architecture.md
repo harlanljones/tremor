@@ -49,9 +49,11 @@ missing an id, a time or coordinates, is skipped, not treated as an error, becau
 carries incomplete records. Magnitude, place, felt reports and the PAGER alert are
 optional and stay `Option` all the way to the screen.
 
-`merge(base, overlay)` joins two lists by event id. The overlay wins, because USGS revises
-events after it first publishes them. The join does not follow a change of an event's
-preferred id, so an event can be listed twice until the next 30-day fetch replaces the list.
+`merge(base, overlay)` joins two lists. Two records are the same event when they share an
+id, or when one lists the other's id in its `ids` list: USGS changes an event's preferred
+id when another network's solution takes over, and about one event in ten in the 30-day
+feed carries more than one id. Of the records for one event the most recently updated is
+kept, and on a tie the overlay wins.
 
 ### Polling
 

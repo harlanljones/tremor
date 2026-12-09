@@ -9,6 +9,7 @@ fn day() -> Vec<Quake> {
 fn q(id: &str, t: i64, mag: f32) -> Quake {
     Quake {
         id: id.into(),
+        ids: vec![id.into()],
         time_ms: t,
         updated_ms: t,
         mag: Some(mag),
@@ -413,4 +414,44 @@ fn cache_store_leaves_no_temp_files() {
     let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     assert_eq!(names, ["all_hour.geojson"]);
     assert_eq!(cache::load(dir.path(), FeedKind::Hour).unwrap().0, b"two");
+}
+
+#[test]
+fn parses_the_alternate_id_list() {
+    let body = br#"{"features":[
+        {"id":"us2","properties":{"time":20,"ids":",ci1,us2,"},"geometry":{"coordinates":[1,2,3]}},
+        {"id":"nc3","properties":{"time":10},"geometry":{"coordinates":[1,2,3]}}
+    ]}"#;
+    let quakes = parse_feed(body).unwrap().quakes;
+    assert_eq!(quakes[0].ids, ["ci1", "us2"]);
+    assert_eq!(quakes[1].ids, ["nc3"], "an event always lists its own id");
+}
+
+#[test]
+fn merge_joins_an_event_whose_preferred_id_changed() {
+    // The 30-day body still has the event as "ci1". The hourly feed now calls it "us2".
+    let month = vec![q("ci1", 100, 4.0), q("other", 50, 1.0)];
+    let mut renamed = q("us2", 100, 4.3);
+    renamed.ids = vec!["ci1".into(), "us2".into()];
+    renamed.updated_ms = 200;
+    let out = merge(&month, std::slice::from_ref(&renamed));
+    assert_eq!(out.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(), ["us2", "other"]);
+    assert_eq!(out[0].mag, Some(4.3));
+    // The other way round: the fresh 30-day body has the new id, the hourly copy is the old one.
+    let out = merge(std::slice::from_ref(&renamed), &[q("ci1", 100, 4.0)]);
+    assert_eq!(out.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(), ["us2"], "the newer record wins, even from the base");
+}
+
+#[test]
+fn merge_keeps_the_most_recently_updated_record() {
+    let mut fresh = q("a", 100, 5.0);
+    fresh.updated_ms = 300;
+    let mut stale = q("a", 100, 4.0);
+    stale.updated_ms = 200;
+    assert_eq!(merge(std::slice::from_ref(&fresh), std::slice::from_ref(&stale))[0].mag, Some(5.0), "a stale overlay does not win");
+    assert_eq!(merge(std::slice::from_ref(&stale), std::slice::from_ref(&fresh))[0].mag, Some(5.0));
+    // Same update time: the overlay wins, as before.
+    assert_eq!(merge(&[q("a", 100, 1.0)], &[q("a", 100, 2.0)])[0].mag, Some(2.0));
+    // Distinct events are never joined.
+    assert_eq!(merge(&[q("a", 1, 1.0)], &[q("b", 2, 1.0)]).len(), 2);
 }

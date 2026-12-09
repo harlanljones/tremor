@@ -6,6 +6,9 @@ use serde::Deserialize;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Quake {
     pub id: String,
+    /// Every id USGS knows this event by, from the feed's `ids` list. It includes `id`.
+    /// The preferred id can change when another network's solution takes over.
+    pub ids: Vec<String>,
     pub time_ms: i64,
     pub updated_ms: i64,
     pub mag: Option<f32>,
@@ -60,6 +63,7 @@ struct RawProps {
     place: Option<String>,
     time: Option<i64>,
     updated: Option<i64>,
+    ids: Option<String>,
     url: Option<String>,
     felt: Option<i64>,
     alert: Option<String>,
@@ -94,8 +98,14 @@ pub fn parse_feed(bytes: &[u8]) -> Result<Feed> {
             continue;
         };
         let p = f.properties;
+        // The feed writes the list as ",ci123,us456,".
+        let mut ids: Vec<String> = p.ids.as_deref().unwrap_or("").split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
+        if !ids.contains(&id) {
+            ids.push(id.clone());
+        }
         quakes.push(Quake {
             id,
+            ids,
             time_ms,
             updated_ms: p.updated.unwrap_or(time_ms),
             mag: p.mag.filter(|m| m.is_finite()),
@@ -117,12 +127,27 @@ pub fn parse_feed(bytes: &[u8]) -> Result<Feed> {
     Ok(Feed { generated_ms: raw.metadata.and_then(|m| m.generated).unwrap_or(0), quakes })
 }
 
-/// Merge `overlay` into `base` by id (overlay wins), newest first.
+/// Merge `overlay` into `base`, newest first.
+///
+/// Two records are the same event when they share an id, or when one lists the other's id
+/// among its alternate ids (USGS changed the preferred id between the two fetches). Of the
+/// records for one event the most recently updated is kept; on a tie the overlay wins.
 pub fn merge(base: &[Quake], overlay: &[Quake]) -> Vec<Quake> {
     use std::collections::HashSet;
-    let seen: HashSet<&str> = overlay.iter().map(|q| q.id.as_str()).collect();
-    let mut out: Vec<Quake> = overlay.to_vec();
-    out.extend(base.iter().filter(|q| !seen.contains(q.id.as_str())).cloned());
+    // Best first: latest update, then overlay before base. The sort is stable, so within
+    // one list the feed's own order breaks any remaining tie.
+    let mut ranked: Vec<(&Quake, bool)> = overlay.iter().map(|q| (q, true)).chain(base.iter().map(|q| (q, false))).collect();
+    ranked.sort_by_key(|&(q, from_overlay)| (std::cmp::Reverse(q.updated_ms), !from_overlay));
+    let mut claimed: HashSet<&str> = HashSet::new();
+    let mut out: Vec<Quake> = Vec::with_capacity(ranked.len());
+    for (q, _) in ranked {
+        if claimed.contains(q.id.as_str()) || q.ids.iter().any(|i| claimed.contains(i.as_str())) {
+            continue;
+        }
+        claimed.insert(q.id.as_str());
+        claimed.extend(q.ids.iter().map(String::as_str));
+        out.push(q.clone());
+    }
     out.sort_by_key(|q| std::cmp::Reverse(q.time_ms));
     out
 }
