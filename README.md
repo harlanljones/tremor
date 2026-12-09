@@ -3,7 +3,24 @@
 A native earthquake dashboard for Linux, written in Rust with GPUI. It reads the
 public USGS earthquake feeds and shows the last 24 hours, 7 days or 30 days.
 
+It answers one question: does any recent earthquake need a closer look right now?
+
 ![Tremor in the dark theme](docs/dark-live.png)
+
+| Light theme | Selected event on the map |
+| --- | --- |
+| ![Light theme](docs/light-live-scale125.png) | ![Selection marker](docs/dark-selection.png) |
+
+## Contents
+
+- [What it shows](#what-it-shows)
+- [Run](#run)
+- [Keyboard](#keyboard)
+- [Environment variables](#environment-variables)
+- [How it works](#how-it-works)
+- [Tests](#tests)
+- [Status](#status)
+- [Data and assets](#data-and-assets)
 
 ## What it shows
 
@@ -24,6 +41,12 @@ You need a recent Rust toolchain (edition 2024) and a Wayland or X11 desktop wit
 
 ```bash
 cargo run --release
+```
+
+To print the headline numbers without opening a window:
+
+```bash
+cargo run --release -- --dump
 ```
 
 The first build takes a few minutes. Feed bodies are cached in `~/.cache/tremor`, so the
@@ -50,6 +73,18 @@ app still opens with the last data when the network is down.
 | `TREMOR_FIXTURE=path` | Load one GeoJSON file and do not poll |
 | `TREMOR_FEED_BASE=url` | Read the feeds from another base URL |
 
+## How it works
+
+Feed bodies become a list of events, the list becomes one snapshot of everything on
+screen, and the view draws the snapshot. Parsing, aggregation and rasterising are pure
+functions with no dependency on the window, which is what the tests cover.
+
+Charts are laid out in device pixels, so the dither and dot patterns stay crisp at
+fractional display scales such as 1.25 and 1.875.
+
+- [Architecture](docs/architecture.md): modules, data flow, polling, drawing.
+- [Design](docs/design.md): what the screen is for and the rules it follows.
+
 ## Tests
 
 ```bash
@@ -58,6 +93,12 @@ cargo test
 
 The tests cover the feed parser, the period and baseline arithmetic, the attention rules
 and the rasterisers at display scales 1.0, 1.25, 1.875 and 2.0.
+
+## Status
+
+Tremor is a personal project at version 0.1. It was built and checked on one machine:
+Arch Linux with Hyprland on Wayland, at display scales 1.25 and 1.875. Other desktops and
+operating systems are untested. There is no packaged release; build it from source.
 
 ## Data and assets
 

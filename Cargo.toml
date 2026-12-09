@@ -3,6 +3,7 @@ name = "tremor"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+default-run = "tremor"
 description = "Native USGS earthquake dashboard in Rust and GPUI"
 
 [dependencies]
