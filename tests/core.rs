@@ -8,9 +8,22 @@ fn day() -> Vec<Quake> {
 
 fn q(id: &str, t: i64, mag: f32) -> Quake {
     Quake {
-        id: id.into(), time_ms: t, updated_ms: t, mag: Some(mag), place: Some("Somewhere".into()),
-        net: "us".into(), kind: "earthquake".into(), reviewed: true, sig: 0, felt: None, alert: None,
-        mag_type: None, lon: 0.0, lat: 0.0, depth_km: Some(10.0), url: None,
+        id: id.into(),
+        time_ms: t,
+        updated_ms: t,
+        mag: Some(mag),
+        place: Some("Somewhere".into()),
+        net: "us".into(),
+        kind: "earthquake".into(),
+        reviewed: true,
+        sig: 0,
+        felt: None,
+        alert: None,
+        mag_type: None,
+        lon: 0.0,
+        lat: 0.0,
+        depth_km: Some(10.0),
+        url: None,
     }
 }
 
@@ -49,7 +62,8 @@ fn merge_overlay_wins_by_id() {
 fn kpis_and_previous_period() {
     let now = 100 * DAY_MS;
     // "old" shows that the data reaches back over the whole previous day.
-    let mut v = vec![q("a", now - HOUR_MS, 5.2), q("b", now - 2 * HOUR_MS, 4.6), q("c", now - 30 * HOUR_MS, 6.1), q("old", now - 3 * DAY_MS, 1.0)];
+    let mut v =
+        vec![q("a", now - HOUR_MS, 5.2), q("b", now - 2 * HOUR_MS, 4.6), q("c", now - 30 * HOUR_MS, 6.1), q("old", now - 3 * DAY_MS, 1.0)];
     v[0].sig = 650;
     let mut boom = q("x", now - HOUR_MS, 9.0);
     boom.kind = "explosion".into();
@@ -240,7 +254,8 @@ fn no_delta_when_the_previous_period_is_not_loaded() {
 #[test]
 fn facet_counts_follow_the_other_filters() {
     let now = 100 * DAY_MS;
-    let mut v = vec![q("a", now - HOUR_MS, 5.0), q("b", now - 2 * HOUR_MS, 3.0), q("c", now - 3 * HOUR_MS, 5.5), q("d", now - 4 * HOUR_MS, 1.0)];
+    let mut v =
+        vec![q("a", now - HOUR_MS, 5.0), q("b", now - 2 * HOUR_MS, 3.0), q("c", now - 3 * HOUR_MS, 5.5), q("d", now - 4 * HOUR_MS, 1.0)];
     v[2].net = "ak".into();
     v[3].net = "ak".into();
     v[3].place = Some("Cobb, CA".into());
@@ -259,7 +274,8 @@ fn facet_counts_follow_the_other_filters() {
 
 #[test]
 fn active_network_is_always_listed() {
-    let nets: Vec<(String, usize)> = ["us", "ak", "ci", "nc", "hv", "tx", "pr"].iter().enumerate().map(|(i, n)| (n.to_string(), 70 - i)).collect();
+    let nets: Vec<(String, usize)> =
+        ["us", "ak", "ci", "nc", "hv", "tx", "pr"].iter().enumerate().map(|(i, n)| (n.to_string(), 70 - i)).collect();
     let names = |active: Option<&str>| agg::net_items(&nets, active, 6).into_iter().map(|n| n.0).collect::<Vec<_>>();
     assert_eq!(names(None), ["us", "ak", "ci", "nc", "hv", "tx"]);
     assert_eq!(names(Some("ak")).len(), 6, "no duplicate when it is already listed");
@@ -281,7 +297,12 @@ fn selection_must_be_a_table_row() {
 
 #[test]
 fn scope_and_empty_text_name_the_active_filters() {
-    let f = |min_mag: Option<f32>, net: Option<&str>, search: &str| Filters { min_mag, net: net.map(String::from), search: search.into(), ..Default::default() };
+    let f = |min_mag: Option<f32>, net: Option<&str>, search: &str| Filters {
+        min_mag,
+        net: net.map(String::from),
+        search: search.into(),
+        ..Default::default()
+    };
     assert_eq!(agg::scope_label(&f(None, None, "")), None);
     assert_eq!(agg::scope_label(&f(None, None, "   ")), None, "spaces are not a search");
     assert_eq!(agg::scope_label(&f(Some(4.5), Some("ak"), " cobb ")).unwrap(), "M4.5+ · AK · \"COBB\"");
@@ -327,7 +348,69 @@ fn last_notable_skips_events_without_a_magnitude() {
     let mut b = q("older", now - 41 * DAY_MS, 6.5);
     b.sig = 700;
     let mut v = vec![a, b];
-    v.sort_by(|x, y| y.time_ms.cmp(&x.time_ms));
+    v.sort_by_key(|q| std::cmp::Reverse(q.time_ms));
     let s = agg::snapshot(&v, now, &Filters::default());
     assert_eq!(s.last_notable.unwrap().mag, 6.5);
+}
+
+#[test]
+fn one_malformed_feature_does_not_reject_the_feed() {
+    let body = br#"{"features":[
+        {"id":"bad1","properties":null,"geometry":{"coordinates":[1,2,3]}},
+        {"id":"bad2","geometry":{"coordinates":[1,2,3]}},
+        {"id":"bad3","properties":{"time":1.5},"geometry":{"coordinates":[1,2,3]}},
+        {"id":"bad4","properties":{"time":10},"geometry":{}},
+        {"id":"bad5","properties":{"time":10},"geometry":{"coordinates":null}},
+        {"id":"ok","properties":{"time":20},"geometry":{"coordinates":[1,2,3]}}
+    ]}"#;
+    let feed = parse_feed(body).expect("the body is still a feed");
+    assert_eq!(feed.quakes.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(), ["ok"]);
+}
+
+#[test]
+fn coverage_start_tracks_holes_between_fetches() {
+    let now = 100 * DAY_MS;
+    // Nothing loaded before: the run starts at the edge of the fetched feed.
+    assert_eq!(agg::coverage_start(None, None, now, DAY_MS), Some(now - DAY_MS));
+    // The last good data is inside the fetched window: the runs join.
+    assert_eq!(agg::coverage_start(None, Some(now - 60_000), now, HOUR_MS), None);
+    assert_eq!(agg::coverage_start(Some(now - DAY_MS), Some(now - 60_000), now, HOUR_MS), Some(now - DAY_MS));
+    // Five hours without a poll, then the hourly feed alone: a hole.
+    assert_eq!(agg::coverage_start(None, Some(now - 5 * HOUR_MS), now, HOUR_MS), Some(now - HOUR_MS));
+    // A stale cache from ten days ago, then the day feed.
+    assert_eq!(agg::coverage_start(None, Some(now - 10 * DAY_MS), now, DAY_MS), Some(now - DAY_MS));
+}
+
+#[test]
+fn data_behind_a_hole_is_not_a_loaded_prior_period() {
+    let now = 100 * DAY_MS;
+    // A ten-day-old cache plus today's events: nothing between 10 days and 24 h ago.
+    let v = vec![q("new", now - HOUR_MS, 5.0), q("old", now - 10 * DAY_MS, 5.0), q("older", now - 40 * DAY_MS, 5.0)];
+    let trusted = agg::snapshot(&v, now, &Filters::default());
+    assert!(trusted.kpis.prev_loaded, "without coverage information the oldest event decides");
+    let holed = agg::snapshot_covered(&v, now, &Filters::default(), Some(now - DAY_MS));
+    assert!(!holed.kpis.prev_loaded);
+    assert_eq!(holed.kpis.m45_prev, None);
+    assert_eq!(holed.percentile, None, "no baseline history behind a hole");
+    let week = agg::snapshot_covered(&v, now, &Filters { period: Period::Week, ..Default::default() }, Some(now - DAY_MS));
+    assert!(week.partial);
+}
+
+#[test]
+fn events_dated_after_now_do_not_wrap_the_day_count() {
+    let now = 100 * DAY_MS;
+    let v = vec![q("future", now + 3 * DAY_MS, 5.0)];
+    let s = agg::snapshot(&v, now, &Filters::default());
+    assert_eq!(s.percentile, None);
+    assert!(s.percentile_n <= 29);
+}
+
+#[test]
+fn cache_store_leaves_no_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    cache::store(dir.path(), FeedKind::Hour, b"one").unwrap();
+    cache::store(dir.path(), FeedKind::Hour, b"two").unwrap();
+    let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(names, ["all_hour.geojson"]);
+    assert_eq!(cache::load(dir.path(), FeedKind::Hour).unwrap().0, b"two");
 }

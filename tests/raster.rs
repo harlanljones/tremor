@@ -65,8 +65,14 @@ fn land_mask_spot_checks() {
 #[test]
 fn map_marks_events_and_keeps_big_ones_on_top() {
     let style = MapStyle {
-        dot: 2, pitch: 4, bg: BG, land: [50, 50, 50, 255], event: FG, event_old: [120, 120, 120, 255],
-        accent: [0, 120, 255, 255], accent_mag: 6.0,
+        dot: 2,
+        pitch: 4,
+        bg: BG,
+        land: [50, 50, 50, 255],
+        event: FG,
+        event_old: [120, 120, 120, 255],
+        accent: [0, 120, 255, 255],
+        accent_mag: 6.0,
     };
     let events = [
         MapEvent { lon: -150.0, lat: 0.0, mag: 3.0, age: 0.1 },

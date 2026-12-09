@@ -174,25 +174,42 @@ pub fn percentile_rank(current: u32, prior: &[u32]) -> Option<u8> {
 }
 
 fn is_notable(q: &Quake) -> bool {
-    q.sig >= 600
-        || q.felt.is_some_and(|f| f >= 100)
-        || q.alert.as_deref().is_some_and(|a| a != "green")
+    q.sig >= 600 || q.felt.is_some_and(|f| f >= 100) || q.alert.as_deref().is_some_and(|a| a != "green")
 }
 
 pub fn snapshot(quakes: &[Quake], now_ms: i64, f: &Filters) -> Snapshot {
+    snapshot_covered(quakes, now_ms, f, None)
+}
+
+/// Where the unbroken run of loaded data that ends at `now_ms` starts, after a good fetch.
+///
+/// `current` is the start so far (`None` = as far back as the events go). `last_good` is when
+/// the data was last complete up to its own "now". `window_ms` is how far back the fetched
+/// feed reaches. A fetch that reaches back to `last_good` joins the two runs; one that does
+/// not leaves a hole, so the run now starts at the edge of the fetched feed.
+pub fn coverage_start(current: Option<i64>, last_good: Option<i64>, now_ms: i64, window_ms: i64) -> Option<i64> {
+    let edge = now_ms - window_ms;
+    match last_good {
+        Some(t) if t >= edge => current,
+        _ => Some(current.map_or(edge, |c| c.max(edge))),
+    }
+}
+
+/// `snapshot`, told where the unbroken run of loaded data starts. Events older than
+/// `covered_from` may sit behind a hole, so they do not count as a loaded prior period
+/// or as baseline history.
+pub fn snapshot_covered(quakes: &[Quake], now_ms: i64, f: &Filters, covered_from: Option<i64>) -> Snapshot {
     let span = f.period.ms();
     let (cur_start, prev_start) = (now_ms - span, now_ms - 2 * span);
     let eq: Vec<&Quake> = quakes.iter().filter(|q| q.is_earthquake()).collect();
     let cur: Vec<&Quake> = eq.iter().copied().filter(|q| in_window(q, cur_start, now_ms)).collect();
     // How far back the loaded data reaches. A feed is never cut exactly at a window edge,
     // so allow a small slack before calling a window "not loaded".
-    let oldest = eq.iter().map(|q| q.time_ms).min().unwrap_or(now_ms);
+    let oldest = eq.iter().map(|q| q.time_ms).min().unwrap_or(now_ms).max(covered_from.unwrap_or(i64::MIN));
     let slack = span / 24;
     let prev_loaded = f.period.has_previous() && oldest <= prev_start + slack;
     let partial = oldest > cur_start + slack;
-    let prev: Option<Vec<&Quake>> = prev_loaded.then(|| {
-        eq.iter().copied().filter(|q| in_window(q, prev_start, cur_start)).collect()
-    });
+    let prev: Option<Vec<&Quake>> = prev_loaded.then(|| eq.iter().copied().filter(|q| in_window(q, prev_start, cur_start)).collect());
 
     fn max_mag<'a>(v: &[&'a Quake]) -> Option<(f32, &'a Quake)> {
         v.iter().filter_map(|q| q.mag.map(|m| (m, *q))).max_by(|a, b| a.0.total_cmp(&b.0))
@@ -242,7 +259,8 @@ pub fn snapshot(quakes: &[Quake], now_ms: i64, f: &Filters) -> Snapshot {
     // Only trust the baseline when the feed really reaches back about 30 days. `full_days`
     // counts the 24 h windows, back from now, that the data covers completely; the last
     // 24 h is one of them, so one fewer is usable as history.
-    let covered_ms = now_ms - oldest;
+    // Events dated after `now_ms` (a clock that is behind) must not wrap the day count.
+    let covered_ms = (now_ms - oldest).max(0);
     let full_days = ((covered_ms + HOUR_MS) / DAY_MS) as usize;
     let prior = &m45_daily[..29];
     let usable = &prior[29 - full_days.saturating_sub(1).min(29)..];
@@ -322,16 +340,11 @@ pub fn snapshot(quakes: &[Quake], now_ms: i64, f: &Filters) -> Snapshot {
     // Events first, newest first; the network statements (no event id) go after them.
     attention.sort_by(|a, b| a.quake_id.is_none().cmp(&b.quake_id.is_none()).then(b.time_ms.cmp(&a.time_ms)));
 
-    let last_notable = eq.iter().filter(|q| is_notable(q)).find_map(|q| {
-        q.mag.map(|m| Largest { mag: m, place: place_of(q), time_ms: q.time_ms })
-    });
+    let last_notable =
+        eq.iter().filter(|q| is_notable(q)).find_map(|q| q.mag.map(|m| Largest { mag: m, place: place_of(q), time_ms: q.time_ms }));
 
-    let rows: Vec<usize> = quakes
-        .iter()
-        .enumerate()
-        .filter(|(_, q)| in_window(q, cur_start, now_ms) && passes(q))
-        .map(|(i, _)| i)
-        .collect();
+    let rows: Vec<usize> =
+        quakes.iter().enumerate().filter(|(_, q)| in_window(q, cur_start, now_ms) && passes(q)).map(|(i, _)| i).collect();
     let other_types = rows.iter().filter(|&&i| !quakes[i].is_earthquake()).count();
 
     let map: Vec<MapPoint> = cur
@@ -368,11 +381,11 @@ pub fn snapshot(quakes: &[Quake], now_ms: i64, f: &Filters) -> Snapshot {
 /// is not among them (with a count of 0 when it has no events), so a filter is never hidden.
 pub fn net_items(nets: &[(String, usize)], active: Option<&str>, limit: usize) -> Vec<(String, usize)> {
     let mut out: Vec<(String, usize)> = nets.iter().take(limit).cloned().collect();
-    if let Some(a) = active {
-        if !out.iter().any(|(n, _)| n == a) {
-            let count = nets.iter().find(|(n, _)| n == a).map(|n| n.1).unwrap_or(0);
-            out.push((a.to_string(), count));
-        }
+    if let Some(a) = active
+        && !out.iter().any(|(n, _)| n == a)
+    {
+        let count = nets.iter().find(|(n, _)| n == a).map(|n| n.1).unwrap_or(0);
+        out.push((a.to_string(), count));
     }
     out
 }

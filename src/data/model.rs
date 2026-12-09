@@ -38,7 +38,8 @@ pub struct Feed {
 #[derive(Deserialize)]
 struct RawFeed {
     metadata: Option<RawMeta>,
-    features: Vec<RawFeature>,
+    /// Kept raw so that one malformed feature is skipped, not fatal to the whole body.
+    features: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -73,21 +74,23 @@ struct RawProps {
 
 #[derive(Deserialize)]
 struct RawGeom {
+    #[serde(default)]
     coordinates: Vec<Option<f64>>,
 }
 
-/// Parse a feed body. Features without an id, a time or coordinates are skipped.
+/// Parse a feed body. Features that are malformed, or have no id, time or coordinates, are skipped.
 /// The result is sorted newest first.
 pub fn parse_feed(bytes: &[u8]) -> Result<Feed> {
     let raw: RawFeed = serde_json::from_slice(bytes).context("feed is not valid GeoJSON")?;
     let mut quakes = Vec::with_capacity(raw.features.len());
     for f in raw.features {
+        let Ok(f) = serde_json::from_value::<RawFeature>(f) else {
+            continue;
+        };
         let (Some(id), Some(time_ms), Some(geom)) = (f.id, f.properties.time, f.geometry) else {
             continue;
         };
-        let (Some(Some(lon)), Some(Some(lat))) =
-            (geom.coordinates.first().copied(), geom.coordinates.get(1).copied())
-        else {
+        let (Some(Some(lon)), Some(Some(lat))) = (geom.coordinates.first().copied(), geom.coordinates.get(1).copied()) else {
             continue;
         };
         let p = f.properties;
@@ -110,7 +113,7 @@ pub fn parse_feed(bytes: &[u8]) -> Result<Feed> {
             url: p.url,
         });
     }
-    quakes.sort_by(|a, b| b.time_ms.cmp(&a.time_ms));
+    quakes.sort_by_key(|q| std::cmp::Reverse(q.time_ms));
     Ok(Feed { generated_ms: raw.metadata.and_then(|m| m.generated).unwrap_or(0), quakes })
 }
 
@@ -120,6 +123,6 @@ pub fn merge(base: &[Quake], overlay: &[Quake]) -> Vec<Quake> {
     let seen: HashSet<&str> = overlay.iter().map(|q| q.id.as_str()).collect();
     let mut out: Vec<Quake> = overlay.to_vec();
     out.extend(base.iter().filter(|q| !seen.contains(q.id.as_str())).cloned());
-    out.sort_by(|a, b| b.time_ms.cmp(&a.time_ms));
+    out.sort_by_key(|q| std::cmp::Reverse(q.time_ms));
     out
 }

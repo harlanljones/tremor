@@ -90,7 +90,9 @@ These are the constraints that shaped the labels.
 
 ## Known limits
 
-- Below 1360 px wide the table hides the age, network and significance columns.
+- Below 1360 px wide the table hides the age, network and significance columns. Below
+  1180 px, which only a tiling window manager can force, it also hides depth and status so
+  the place column stays.
 - The map covers latitudes 78° north to 58° south. An event outside that range is listed
   and can be selected, and its readout says "off map".
 - The arrow and return glyphs in the shortcut hint are not in Geist Mono and come from a

@@ -14,13 +14,7 @@ fn main() {
             .as_array()
             .unwrap()
             .iter()
-            .map(|ring| {
-                ring.as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap()))
-                    .collect()
-            })
+            .map(|ring| ring.as_array().unwrap().iter().map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap())).collect())
             .collect();
         for row in 0..H {
             let lat = 90.0 - (row as f64 + 0.5) * 180.0 / H as f64;
@@ -34,7 +28,7 @@ fn main() {
                 }
             }
             xs.sort_by(|a, b| a.total_cmp(b));
-            for pair in xs.chunks_exact(2) {
+            for pair in xs.as_chunks::<2>().0 {
                 for col in 0..W {
                     let lon = -180.0 + (col as f64 + 0.5) * 360.0 / W as f64;
                     if lon >= pair[0] && lon < pair[1] {

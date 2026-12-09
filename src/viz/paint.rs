@@ -62,6 +62,7 @@ fn square(window: &mut Window, origin: Point<Pixels>, x_dev: u32, y_dev: u32, si
 }
 
 /// Filled rectangle in device pixels relative to `origin`. Coordinates may be negative.
+#[allow(clippy::too_many_arguments)]
 fn rect(window: &mut Window, origin: Point<Pixels>, x: i64, y: i64, w: u32, h: u32, sf: f32, c: Hsla) {
     let o = point(origin.x + px(x as f32 / sf), origin.y + px(y as f32 / sf));
     window.paint_quad(fill(Bounds { origin: o, size: size(px(w as f32 / sf), px(h as f32 / sf)) }, c));
@@ -294,7 +295,8 @@ pub fn gauge(fraction: Option<f32>, t: Tokens) -> impl IntoElement {
                 for s in 0..segs {
                     let (a, z) = (p * s as f32 / segs as f32, p * (s + 1) as f32 / segs as f32);
                     let k = ((s + 1) as f32 / segs as f32).powf(0.6);
-                    let c = Rgba { r: from.r + (to.r - from.r) * k, g: from.g + (to.g - from.g) * k, b: from.b + (to.b - from.b) * k, a: 1.0 };
+                    let c =
+                        Rgba { r: from.r + (to.r - from.r) * k, g: from.g + (to.g - from.g) * k, b: from.b + (to.b - from.b) * k, a: 1.0 };
                     let mut arc = PathBuilder::stroke(px(7.0));
                     arc.move_to(at(rr, (a - 0.004).max(0.0)));
                     arc.arc_to(point(px(rr), px(rr)), px(0.0), false, true, at(rr, z));

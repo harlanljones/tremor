@@ -18,9 +18,15 @@ fn path(dir: &Path, kind: FeedKind) -> PathBuf {
 pub fn store(dir: &Path, kind: FeedKind, body: &[u8]) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let dest = path(dir, kind);
-    let tmp = dir.join(format!(".{}.tmp", kind.file()));
+    // A unique name: a manual refresh can overlap the polling loop's fetch of the same feed.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.{}.{seq}.tmp", kind.file(), std::process::id()));
     fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, &dest).with_context(|| format!("renaming to {}", dest.display()))?;
+    if let Err(e) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("renaming to {}", dest.display()));
+    }
     Ok(())
 }
 

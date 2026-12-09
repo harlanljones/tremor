@@ -44,22 +44,25 @@ runtime in the crate.
 
 ### Model
 
-`parse_feed` turns a GeoJSON body into `Quake` values. A feature that is missing an id, a
-time or coordinates is skipped, not treated as an error, because the feed sometimes
+`parse_feed` turns a GeoJSON body into `Quake` values. A feature that is malformed, or is
+missing an id, a time or coordinates, is skipped, not treated as an error, because the feed sometimes
 carries incomplete records. Magnitude, place, felt reports and the PAGER alert are
 optional and stay `Option` all the way to the screen.
 
 `merge(base, overlay)` joins two lists by event id. The overlay wins, because USGS revises
-events after it first publishes them.
+events after it first publishes them. The join does not follow a change of an event's
+preferred id, so an event can be listed twice until the next 30-day fetch replaces the list.
 
 ### Polling
 
 `Dashboard::start_polling` runs one loop:
 
 1. Load the cached bodies, if any, and paint them.
-2. Fetch `all_day` and `all_month`.
+2. Fetch `all_hour`, `all_day` and `all_month`.
 3. Every 60 seconds fetch `all_hour`. Every 20th tick also fetch `all_month`.
 4. If the 30-day fetch fails, try it again on the next tick.
+5. If more than 50 minutes passed since the last good fetch (a suspended laptop, say),
+   fetch `all_month` too, because the hourly feed alone would leave a hole.
 
 A body is written to the cache only after it parses. The write goes to a temporary file
 that is then renamed, so a crash cannot leave half a file.
@@ -96,6 +99,9 @@ function, and it runs again after every fetch and every filter change.
   three-hour buckets, or 30 one-day buckets.
 - **The previous period is optional.** A comparison exists only when the loaded data
   reaches back to the start of the previous window. The 30-day period never has one.
+- **Holes are tracked.** `coverage_start` records where the unbroken run of loaded data
+  begins. Old cached events behind a hole stay in the table, but they do not count as a
+  loaded previous period or as baseline history.
 
 ### Attention rules
 

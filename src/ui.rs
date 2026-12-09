@@ -15,15 +15,17 @@ use crate::theme::*;
 use crate::viz::paint::{self, Probe, Sprite};
 use crate::viz::raster;
 use crate::viz::raster::MapEvent;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Sizable as _, Theme};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const FRESH_MS: i64 = 3 * 60_000;
+/// A gap between good polls longer than this cannot be filled by the hourly feed.
+const HOLE_MS: i64 = 50 * 60_000;
 
 gpui_kit::actions!(
     tremor,
@@ -68,6 +70,10 @@ pub struct Dashboard {
     /// The last Hour/Day poll failed; the last Month fetch failed.
     poll_failed: bool,
     month_failed: bool,
+    /// A manual refresh is in flight.
+    refreshing: bool,
+    /// Start of the unbroken run of loaded data; `None` = as far back as the events go.
+    covered_from: Option<i64>,
     loading: bool,
     fixture: bool,
     /// Set when the rendered controls may have changed; the next frame then checks that
@@ -75,6 +81,8 @@ pub struct Dashboard {
     focus_check: bool,
     /// Narrow window: the table drops its least important columns.
     compact: bool,
+    /// Below the minimum width (a tiling window manager can force this): keep the place column.
+    narrow: bool,
     /// Height of the chart row; it shrinks with the window so the bottom band keeps room.
     chart_h: f32,
     selected: Option<String>,
@@ -113,10 +121,10 @@ fn fetch_and_cache(kind: FeedKind, dir: PathBuf) -> Fetched {
 fn load_cache(dir: PathBuf) -> Option<(Vec<Quake>, i64)> {
     let mut bodies: Vec<(i64, Vec<Quake>)> = Vec::new();
     for kind in [FeedKind::Month, FeedKind::Day, FeedKind::Hour] {
-        if let Some((body, written)) = cache::load(&dir, kind) {
-            if let Ok(parsed) = parse_feed(&body) {
-                bodies.push((written, parsed.quakes));
-            }
+        if let Some((body, written)) = cache::load(&dir, kind)
+            && let Ok(parsed) = parse_feed(&body)
+        {
+            bodies.push((written, parsed.quakes));
         }
     }
     // Oldest file first, so the newest copy of an event wins whichever feed it came from.
@@ -156,10 +164,13 @@ impl Dashboard {
             last_error: None,
             poll_failed: false,
             month_failed: false,
+            refreshing: false,
+            covered_from: None,
             loading: true,
             fixture: false,
             focus_check: false,
             compact: false,
+            narrow: false,
             chart_h: 336.0,
             selected: None,
             map_sprite: Sprite::default(),
@@ -213,9 +224,12 @@ impl Dashboard {
             let mut tick: u64 = 0;
             loop {
                 // A failed 30-day fetch is tried again on the next tick, not 20 minutes later.
-                let retry_month = this.update(cx, |d, _| d.month_failed).unwrap_or(false);
+                // So is a wake from suspend: the hourly feed alone would leave a hole.
+                let retry_month =
+                    this.update(cx, |d, _| d.month_failed || d.last_ok_ms.is_some_and(|t| cache::now_ms() - t > HOLE_MS)).unwrap_or(false);
                 let kinds: &[FeedKind] = match tick {
-                    0 => &[FeedKind::Day, FeedKind::Month],
+                    // Hour first, so the 30-day body is merged with the newest events.
+                    0 => &[FeedKind::Hour, FeedKind::Day, FeedKind::Month],
                     t if t % 20 == 0 || retry_month => &[FeedKind::Hour, FeedKind::Month],
                     _ => &[FeedKind::Hour],
                 };
@@ -244,9 +258,10 @@ impl Dashboard {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.fixture {
+        if self.fixture || self.refreshing {
             return;
         }
+        self.refreshing = true;
         let dir = cache::default_dir();
         cx.spawn(async move |this, cx| {
             let res = cx.background_spawn(async move { fetch_and_cache(FeedKind::Month, dir) }).await;
@@ -256,7 +271,14 @@ impl Dashboard {
     }
 
     fn apply(&mut self, res: Fetched, cx: &mut Context<Self>) {
-        self.loading = false;
+        // The 30-day feed is the last fetch of the first tick and the only one of a refresh.
+        // An earlier failure must not show "unavailable" while it is still on its way.
+        if matches!(res, Err((FeedKind::Month, _))) {
+            self.loading = false;
+        }
+        if matches!(res, Ok((FeedKind::Month, _)) | Err((FeedKind::Month, _))) {
+            self.refreshing = false;
+        }
         match res {
             Ok((kind, quakes)) => {
                 self.quakes = Arc::new(match kind {
@@ -266,7 +288,14 @@ impl Dashboard {
                 if kind == FeedKind::Hour {
                     self.last_hour = quakes;
                 }
-                self.last_ok_ms = Some(cache::now_ms());
+                let now = cache::now_ms();
+                self.covered_from = match kind {
+                    FeedKind::Month => None,
+                    FeedKind::Day => agg::coverage_start(self.covered_from, self.last_ok_ms.or(self.cache_ms), now, agg::DAY_MS),
+                    FeedKind::Hour => agg::coverage_start(self.covered_from, self.last_ok_ms.or(self.cache_ms), now, agg::HOUR_MS),
+                };
+                self.loading = false;
+                self.last_ok_ms = Some(now);
                 self.last_error = None;
                 match kind {
                     FeedKind::Month => self.month_failed = false,
@@ -313,10 +342,8 @@ impl Dashboard {
     }
 
     fn recompute(&mut self) {
-        let snap = agg::snapshot(&self.quakes, self.anchor_ms(), &self.filters);
-        self.map_events = Arc::new(
-            snap.map.iter().map(|p| MapEvent { lon: p.lon, lat: p.lat, mag: p.mag, age: p.age }).collect(),
-        );
+        let snap = agg::snapshot_covered(&self.quakes, self.anchor_ms(), &self.filters, self.covered_from);
+        self.map_events = Arc::new(snap.map.iter().map(|p| MapEvent { lon: p.lon, lat: p.lat, mag: p.mag, age: p.age }).collect());
         self.snap = Arc::new(snap);
         self.generation += 1;
         // A selection that left the table would still mark the map and fill the readout.
@@ -370,9 +397,7 @@ impl Dashboard {
         if rows.is_empty() {
             return;
         }
-        let current = self.selected.as_deref().and_then(|sel| {
-            rows.iter().position(|&qi| self.quakes.get(qi).is_some_and(|q| q.id == sel))
-        });
+        let current = self.selected.as_deref().and_then(|sel| rows.iter().position(|&qi| self.quakes.get(qi).is_some_and(|q| q.id == sel)));
         let ix = match current {
             Some(ix) => ix.saturating_add_signed(step).min(rows.len() - 1),
             None => 0,
@@ -385,9 +410,10 @@ impl Dashboard {
     }
 
     fn open_selected(&self, cx: &mut Context<Self>) {
-        let url = self.selected.as_deref().and_then(|sel| {
-            self.snap.rows.iter().filter_map(|&qi| self.quakes.get(qi)).find(|q| q.id == sel).and_then(|q| q.url.clone())
-        });
+        let url = self
+            .selected
+            .as_deref()
+            .and_then(|sel| self.snap.rows.iter().filter_map(|&qi| self.quakes.get(qi)).find(|q| q.id == sel).and_then(|q| q.url.clone()));
         if let Some(url) = url {
             cx.open_url(&url);
         }
@@ -407,9 +433,8 @@ impl Dashboard {
             cx.notify();
             return;
         }
-        if self.search.read(cx).focus_handle(cx).is_focused(window) {
-            self.clear_search(window, cx);
-        } else if self.selected.take().is_none() {
+        // In the search field: clear it. Elsewhere: drop the selection, or the search if there is none.
+        if self.search.read(cx).focus_handle(cx).is_focused(window) || self.selected.take().is_none() {
             self.clear_search(window, cx);
         }
         self.focus.focus(window, cx);
@@ -426,10 +451,7 @@ impl Dashboard {
 
     /// The "···" button of a row: open its menu, or close it when it is the one already open.
     fn toggle_menu(&mut self, id: String, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let just_closed = self
-            .menu_closed
-            .take()
-            .is_some_and(|(closed, when)| closed == id && when.elapsed() < Duration::from_millis(500));
+        let just_closed = self.menu_closed.take().is_some_and(|(closed, when)| closed == id && when.elapsed() < Duration::from_millis(500));
         let open_here = self.menu.as_ref().is_some_and(|(open, _)| *open == id);
         self.menu = if just_closed || open_here { None } else { Some((id, at)) };
         self.menu_ix = None;
@@ -538,10 +560,7 @@ impl Dashboard {
             .child(item(0, "menu-open", "Open USGS page", has_url))
             .child(item(1, "menu-copy", "Copy coordinates", true))
             .child(item(2, "menu-map", "Show on map", true));
-        Some(
-            deferred(anchored().position(pos).anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.0)).child(menu))
-                .with_priority(1),
-        )
+        Some(deferred(anchored().position(pos).anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.0)).child(menu)).with_priority(1))
     }
 
     fn sprite_key(&self) -> u64 {
@@ -565,9 +584,7 @@ impl Dashboard {
         let now = cache::now_ms();
         match (self.last_ok_ms, self.cache_ms) {
             (Some(ok), _) => (format!("STALE {}", agg::age_label(now, ok).to_uppercase()), t.warning),
-            (None, Some(c)) if !self.loading => {
-                (format!("OFFLINE · CACHED {}", agg::age_label(now, c).to_uppercase()), t.warning)
-            }
+            (None, Some(c)) if !self.loading => (format!("OFFLINE · CACHED {}", agg::age_label(now, c).to_uppercase()), t.warning),
             (None, Some(c)) => (format!("CONNECTING · CACHED {}", agg::age_label(now, c).to_uppercase()), t.muted),
             (None, None) if self.loading => ("CONNECTING".into(), t.muted),
             _ => ("OFFLINE".into(), t.warning),
@@ -589,19 +606,16 @@ fn label(text: impl AsRef<str>, color: u32) -> Div {
         .text_size(px(T_LABEL))
         .line_height(px(12.0))
         .text_color(hex(color))
-        .children(text.as_ref().to_uppercase().chars().map(|c| {
-            if c == ' ' { div().w(px(TRACKING_SPACE)) } else { div().child(SharedString::from(c.to_string())) }
-        }))
+        .children(
+            text.as_ref()
+                .to_uppercase()
+                .chars()
+                .map(|c| if c == ' ' { div().w(px(TRACKING_SPACE)) } else { div().child(SharedString::from(c.to_string())) }),
+        )
 }
 
 fn mono(text: impl Into<SharedString>, color: u32) -> Div {
-    div()
-        .font_family(MONO)
-        .font_features(tnum())
-        .text_size(px(T_MONO))
-        .line_height(px(16.0))
-        .text_color(hex(color))
-        .child(text.into())
+    div().font_family(MONO).font_features(tnum()).text_size(px(T_MONO)).line_height(px(16.0)).text_color(hex(color)).child(text.into())
 }
 
 fn card(t: Tokens) -> Div {
@@ -671,7 +685,7 @@ fn fmt_count(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -720,33 +734,30 @@ impl Dashboard {
         let mut mags = div().flex().flex_col().gap(px(2.0));
         for (i, floor) in MAG_FLOORS.iter().enumerate() {
             let floor = *floor;
-            mags = mags.child(
-                self.nav_item(("mag", i), names[i], s.mag_counts[i], self.filters.min_mag == floor)
-                    .on_click(cx.listener(move |d, ev, window, cx| {
-                        d.release_focus(ev, window, cx);
-                        d.set_filters(|f| f.min_mag = floor, cx)
-                    })),
-            );
+            mags = mags.child(self.nav_item(("mag", i), names[i], s.mag_counts[i], self.filters.min_mag == floor).on_click(cx.listener(
+                move |d, ev, window, cx| {
+                    d.release_focus(ev, window, cx);
+                    d.set_filters(|f| f.min_mag = floor, cx)
+                },
+            )));
         }
         let mut nets = div().flex().flex_col().gap(px(2.0)).child(
-            self.nav_item("net-all", "All networks", s.net_total, self.filters.net.is_none())
-                .on_click(cx.listener(|d, ev, window, cx| {
-                    d.release_focus(ev, window, cx);
-                    d.set_filters(|f| f.net = None, cx)
-                })),
+            self.nav_item("net-all", "All networks", s.net_total, self.filters.net.is_none()).on_click(cx.listener(|d, ev, window, cx| {
+                d.release_focus(ev, window, cx);
+                d.set_filters(|f| f.net = None, cx)
+            })),
         );
         // Keyed by name, so keyboard focus stays on the same network when the list reorders.
         for (net, count) in agg::net_items(&s.nets, self.filters.net.as_deref(), 6) {
             let name = net.clone();
             let id = ElementId::Name(format!("net-{net}").into());
-            nets = nets.child(
-                self.nav_item(id, &net.to_uppercase(), count, self.filters.net.as_ref() == Some(&net))
-                    .on_click(cx.listener(move |d, ev, window, cx| {
-                        d.release_focus(ev, window, cx);
-                        let name = name.clone();
-                        d.set_filters(|f| f.net = Some(name), cx)
-                    })),
-            );
+            nets = nets.child(self.nav_item(id, &net.to_uppercase(), count, self.filters.net.as_ref() == Some(&net)).on_click(
+                cx.listener(move |d, ev, window, cx| {
+                    d.release_focus(ev, window, cx);
+                    let name = name.clone();
+                    d.set_filters(|f| f.net = Some(name), cx)
+                }),
+            ));
         }
         let age_s = self.last_ok_ms.map(|ok| ((cache::now_ms() - ok) / 1000).clamp(0, 60) as usize);
         div()
@@ -767,7 +778,14 @@ impl Dashboard {
                     .h(px(28.0))
                     .px(px(8.0))
                     .child(div().size(px(10.0)).rounded(px(2.0)).bg(hex(t.text)))
-                    .child(div().font_family(SANS).font_weight(FontWeight::MEDIUM).text_size(px(T_LOGO)).text_color(hex(t.text)).child("Tremor")),
+                    .child(
+                        div()
+                            .font_family(SANS)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(T_LOGO))
+                            .text_color(hex(t.text))
+                            .child("Tremor"),
+                    ),
             )
             .child(div().flex().flex_col().gap(px(8.0)).child(label("Magnitude", t.muted).px(px(8.0))).child(mags))
             .child(div().flex().flex_col().gap(px(8.0)).child(label("Network", t.muted).px(px(8.0))).child(nets))
@@ -814,14 +832,7 @@ impl Dashboard {
             .bg(hex(t.recessed))
             .border_1()
             .border_color(hex(if focused { t.accent } else { t.border_card }))
-            .child(
-                Input::new(&self.search)
-                    .small()
-                    .appearance(false)
-                    .font_family(MONO)
-                    .text_size(px(T_MONO))
-                    .text_color(hex(t.text)),
-            )
+            .child(Input::new(&self.search).small().appearance(false).font_family(MONO).text_size(px(T_MONO)).text_color(hex(t.text)))
     }
 
     fn topbar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -860,10 +871,12 @@ impl Dashboard {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(label("USGS", t.muted))
-                    .child(label("/", t.faint))
-                    .child(label("Earthquakes", t.muted))
-                    .child(label("/", t.faint))
+                    .when(!self.narrow, |d| {
+                        d.child(label("USGS", t.muted))
+                            .child(label("/", t.faint))
+                            .child(label("Earthquakes", t.muted))
+                            .child(label("/", t.faint))
+                    })
                     .child(label("Overview", t.text)),
             )
             .child(
@@ -920,14 +933,11 @@ impl Dashboard {
             .flex_col()
             .gap(px(8.0))
             .when_some(hatch, |d, sf| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .size(px(36.0))
-                        .bg(pattern_slash(hex(t.dot_empty), (1.0 * sf).min(2.0), (4.0 * sf).round())),
-                )
+                d.child(div().absolute().top_0().right_0().size(px(36.0)).bg(pattern_slash(
+                    hex(t.dot_empty),
+                    (1.0 * sf).min(2.0),
+                    (4.0 * sf).round(),
+                )))
             })
             .child(label(name, t.muted))
             .child(
@@ -992,7 +1002,14 @@ impl Dashboard {
             .flex()
             .flex_none()
             .gap(px(16.0))
-            .child(self.kpi("Needs attention", fmt_count(s.attention.len()), delta(events, k.notable_prev), Some(attention_note), !s.attention.is_empty(), None))
+            .child(self.kpi(
+                "Needs attention",
+                fmt_count(s.attention.len()),
+                delta(events, k.notable_prev),
+                Some(attention_note),
+                !s.attention.is_empty(),
+                None,
+            ))
             .child(self.kpi("Largest", largest, largest_change, largest_note, false, Some(window.scale_factor())))
             .child(self.kpi("M4.5+", fmt_count(k.m45), delta(k.m45, k.m45_prev), Some("complete worldwide".into()), false, None))
             .child(self.kpi("Located events", fmt_count(k.located), delta(k.located, k.located_prev), Some(located_note), false, None))
@@ -1034,7 +1051,14 @@ impl Dashboard {
                 let off = if on_map(q) { "" } else { " · off map" };
                 (format!("{}{off}", agg::selection_readout(q, if self.compact { 24 } else { 44 })), true)
             }
-            None => (format!("{filtered}{} {} · accent = M6+", fmt_count(self.map_events.len()), if self.map_events.len() == 1 { "event" } else { "events" }), false),
+            None => (
+                format!(
+                    "{filtered}{} {} · accent = M6+",
+                    fmt_count(self.map_events.len()),
+                    if self.map_events.len() == 1 { "event" } else { "events" }
+                ),
+                false,
+            ),
         };
         let unit = raster::bar_unit(self.snap.m45_daily.iter().copied().max().unwrap_or(0));
         // Centred note over a chart that has nothing to draw.
@@ -1049,26 +1073,28 @@ impl Dashboard {
             Period::Week => "per 3 h",
             Period::Month => "per day",
         };
-        let axis = |left: String, right: &str| {
-            div().flex().flex_none().justify_between().child(label(left, t.faint)).child(label(right, t.faint))
-        };
+        let axis =
+            |left: String, right: &str| div().flex().flex_none().justify_between().child(label(left, t.faint)).child(label(right, t.faint));
         div()
             .flex()
             .flex_none()
             .h(px(self.chart_h))
             .gap(px(16.0))
             .child(
-                self.chart_card(format!("Seismicity · {}{}", p.label(), if self.snap.partial { " · partial" } else { "" }), Some(map_right))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .child(paint::dot_map(self.map_sprite.clone(), key, self.map_events.clone(), marker, t))
-                            .when(self.map_events.is_empty(), |d| d.child(empty("No events in this view"))),
-                    ),
+                self.chart_card(
+                    format!("Seismicity · {}{}", p.label(), if self.snap.partial { " · partial" } else { "" }),
+                    Some(map_right),
+                )
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(paint::dot_map(self.map_sprite.clone(), key, self.map_events.clone(), marker, t))
+                        .when(self.map_events.is_empty(), |d| d.child(empty("No events in this view"))),
+                ),
             )
             .child(
                 div()
@@ -1078,32 +1104,42 @@ impl Dashboard {
                     .w(px(360.0))
                     .gap(px(16.0))
                     .child(
-                        self.chart_card("Event rate".into(), Some(if rate_right.1 { rate_right } else { (format!("{filtered}peak {peak} {bucket}"), false) }))
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .child(
-                                div()
-                                    .id("rate-chart")
-                                    .relative()
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .on_mouse_move(cx.listener(move |d, ev: &MouseMoveEvent, window, cx| {
-                                        let (x, w) = paint::probe_x(&rate_probe, ev.position.x, window.scale_factor());
-                                        let ix = raster::series_index(x, w, n_series);
-                                        if d.hover_rate != ix {
-                                            d.hover_rate = ix;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .on_hover(cx.listener(|d, hovered: &bool, _, cx| {
-                                        if !*hovered && d.hover_rate.take().is_some() {
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(paint::area_chart(self.area_sprite.clone(), key, self.snap.series.clone(), self.hover_rate, self.rate_probe.clone(), t))
-                                    .when(peak == 0, |d| d.child(empty("No events in this view"))),
-                            )
-                            .child(axis(format!("-{}", p.label()), "Now")),
+                        self.chart_card(
+                            "Event rate".into(),
+                            Some(if rate_right.1 { rate_right } else { (format!("{filtered}peak {peak} {bucket}"), false) }),
+                        )
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(
+                            div()
+                                .id("rate-chart")
+                                .relative()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .on_mouse_move(cx.listener(move |d, ev: &MouseMoveEvent, window, cx| {
+                                    let (x, w) = paint::probe_x(&rate_probe, ev.position.x, window.scale_factor());
+                                    let ix = raster::series_index(x, w, n_series);
+                                    if d.hover_rate != ix {
+                                        d.hover_rate = ix;
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_hover(cx.listener(|d, hovered: &bool, _, cx| {
+                                    if !*hovered && d.hover_rate.take().is_some() {
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(paint::area_chart(
+                                    self.area_sprite.clone(),
+                                    key,
+                                    self.snap.series.clone(),
+                                    self.hover_rate,
+                                    self.rate_probe.clone(),
+                                    t,
+                                ))
+                                .when(peak == 0, |d| d.child(empty("No events in this view"))),
+                        )
+                        .child(axis(format!("-{}", p.label()), "Now")),
                     )
                     .child(
                         self.chart_card("M4.5+ / 24h".into(), Some(bar_right))
@@ -1167,6 +1203,7 @@ impl Dashboard {
         let place: SharedString = q.place.clone().unwrap_or_else(|| "—".into()).into();
         let cell = |w: f32| div().flex().flex_none().items_center().w(px(w));
         let compact = self.compact;
+        let narrow = self.narrow;
         div()
             .id(("row", ix))
             .flex()
@@ -1188,18 +1225,27 @@ impl Dashboard {
             .child(
                 cell(84.0)
                     .gap(px(8.0))
-                    .child(mono(q.mag.map(|m| format!("{m:.1}")).unwrap_or_else(|| "—".into()), if hot { t.accent_text } else { t.text }).w(px(26.0)).text_right())
+                    .child(
+                        mono(q.mag.map(|m| format!("{m:.1}")).unwrap_or_else(|| "—".into()), if hot { t.accent_text } else { t.text })
+                            .w(px(26.0))
+                            .text_right(),
+                    )
                     .child(paint::meter(mag.round().clamp(0.0, 8.0) as usize, 8, hex(if hot { t.accent } else { t.dot }), t)),
             )
             .child(
-                with_tip(div().id(("place", ix)).flex_1().min_w(px(0.0)).overflow_hidden(), place.clone(), t).child(
-                    div().font_family(SANS).text_size(px(T_BODY)).text_color(hex(t.text)).truncate().child(place),
-                ),
+                with_tip(div().id(("place", ix)).flex_1().min_w(px(0.0)).overflow_hidden(), place.clone(), t)
+                    .child(div().font_family(SANS).text_size(px(T_BODY)).text_color(hex(t.text)).truncate().child(place)),
             )
-            .child(cell(56.0).justify_end().child(mono(q.depth_km.map(|d| format!("{d:.1}")).unwrap_or_else(|| "—".into()), t.muted)))
+            .when(!narrow, |d| {
+                d.child(cell(56.0).justify_end().child(mono(q.depth_km.map(|d| format!("{d:.1}")).unwrap_or_else(|| "—".into()), t.muted)))
+            })
             .when(!compact, |d| d.child(cell(32.0).child(mono(q.net.to_uppercase(), t.muted))))
-            .child(cell(96.0).child(if q.reviewed { pill("Reviewed", t.positive, t) } else { pill("Automatic", t.muted, t) }))
-            .when(!compact, |d| d.child(cell(36.0).justify_end().child(mono(q.sig.to_string(), if q.sig >= 600 { t.accent_text } else { t.muted }))))
+            .when(!narrow, |d| {
+                d.child(cell(96.0).child(if q.reviewed { pill("Reviewed", t.positive, t) } else { pill("Automatic", t.muted, t) }))
+            })
+            .when(!compact, |d| {
+                d.child(cell(36.0).justify_end().child(mono(q.sig.to_string(), if q.sig >= 600 { t.accent_text } else { t.muted })))
+            })
             .child(
                 div()
                     .id(("open", ix))
@@ -1217,7 +1263,11 @@ impl Dashboard {
                     .when(selected, |d| {
                         // Remember where this button is, so "m" can hang the menu from it.
                         let anchor = self.menu_anchor.clone();
-                        d.child(canvas(move |b: Bounds<Pixels>, _, _| anchor.set(Some(b.bottom_right())), |_, _, _, _| {}).absolute().size_full())
+                        d.child(
+                            canvas(move |b: Bounds<Pixels>, _, _| anchor.set(Some(b.bottom_right())), |_, _, _, _| {})
+                                .absolute()
+                                .size_full(),
+                        )
                     })
                     .on_click(cx.listener(move |d, ev: &ClickEvent, _, cx| {
                         // Do not also select the row.
@@ -1274,7 +1324,9 @@ impl Dashboard {
                     .p(px(16.0))
                     .child(label(
                         match agg::scope_label(&self.filters) {
-                            Some(scope) if scope.chars().count() > 32 => format!("[Events · {}…]", scope.chars().take(31).collect::<String>()),
+                            Some(scope) if scope.chars().count() > 32 => {
+                                format!("[Events · {}…]", scope.chars().take(31).collect::<String>())
+                            }
                             Some(scope) => format!("[Events · {scope}]"),
                             None => "[Events]".to_string(),
                         },
@@ -1303,9 +1355,9 @@ impl Dashboard {
                     // Right-aligned over the 26 px number, so header and values share an edge.
                     .child(div().flex().flex_none().w(px(84.0)).child(div().flex().justify_end().w(px(26.0)).child(label("Mag", t.faint))))
                     .child(self.th("Place", None, false))
-                    .child(self.th("Depth km", Some(56.0), true))
+                    .when(!self.narrow, |d| d.child(self.th("Depth km", Some(56.0), true)))
                     .when(!self.compact, |d| d.child(self.th("Net", Some(32.0), false)))
-                    .child(self.th("Status", Some(96.0), false))
+                    .when(!self.narrow, |d| d.child(self.th("Status", Some(96.0), false)))
                     .when(!self.compact, |d| d.child(self.th("Sig", Some(36.0), true)))
                     .child(div().flex_none().w(px(24.0))),
             )
@@ -1355,7 +1407,14 @@ impl Dashboard {
                         if a.quake_id.is_some() { format!("{} ago", agg::age_label(now, a.time_ms)) } else { "last 24h".into() },
                         t.faint,
                     )))
-                    .child(div().font_family(SANS).text_size(px(T_BODY)).text_color(hex(t.text)).truncate().child(SharedString::from(a.title.clone())))
+                    .child(
+                        div()
+                            .font_family(SANS)
+                            .text_size(px(T_BODY))
+                            .text_color(hex(t.text))
+                            .truncate()
+                            .child(SharedString::from(a.title.clone())),
+                    )
                     .child(mono(a.detail.clone(), t.muted)),
             );
         }
@@ -1366,14 +1425,10 @@ impl Dashboard {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .justify_between()
-                    .child(label("[Needs attention]", t.muted))
-                    .child(label(format!("{} {}", s.attention.len(), if s.attention.len() == 1 { "item" } else { "items" }), if s.attention.is_empty() { t.faint } else { t.accent_text })),
-            )
+            .child(div().flex().flex_none().justify_between().child(label("[Needs attention]", t.muted)).child(label(
+                format!("{} {}", s.attention.len(), if s.attention.len() == 1 { "item" } else { "items" }),
+                if s.attention.is_empty() { t.faint } else { t.accent_text },
+            )))
             .child(
                 div()
                     .flex()
@@ -1391,22 +1446,18 @@ impl Dashboard {
                             .w(px(132.0))
                             .gap(px(4.0))
                             .child(
-                                div()
-                                    .relative()
-                                    .h(px(70.0))
-                                    .child(paint::gauge(s.percentile.map(|p| p as f32 / 100.0), t))
-                                    .child(
-                                        div().absolute().bottom_0().left_0().w_full().flex().justify_center().child(
-                                            div()
-                                                .font_family(SANS)
-                                                .font_weight(FontWeight::LIGHT)
-                                                .font_features(tnum())
-                                                .text_size(px(T_GAUGE))
-                                                .line_height(px(24.0))
-                                                .text_color(hex(t.text))
-                                                .child(SharedString::from(gauge_value)),
-                                        ),
+                                div().relative().h(px(70.0)).child(paint::gauge(s.percentile.map(|p| p as f32 / 100.0), t)).child(
+                                    div().absolute().bottom_0().left_0().w_full().flex().justify_center().child(
+                                        div()
+                                            .font_family(SANS)
+                                            .font_weight(FontWeight::LIGHT)
+                                            .font_features(tnum())
+                                            .text_size(px(T_GAUGE))
+                                            .line_height(px(24.0))
+                                            .text_color(hex(t.text))
+                                            .child(SharedString::from(gauge_value)),
                                     ),
+                                ),
                             )
                             // Scale ends, under the two ends of the arc.
                             .child(div().flex().justify_between().child(label("P0", t.faint)).child(label("P100", t.faint))),
@@ -1429,11 +1480,26 @@ impl Dashboard {
         let t = self.t;
         let block = |w: f32, h: f32| div().flex_none().w(px(w)).h(px(h)).rounded(px(R_CHIP)).bg(hex(t.surface_hi));
         let kpi = |value: f32, note: f32| {
-            card(t).flex_1().p(px(16.0)).flex().flex_col().gap(px(8.0)).child(block(72.0, 12.0)).child(block(value, 38.0)).child(block(120.0, 12.0)).child(block(note, 16.0))
+            card(t)
+                .flex_1()
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(block(72.0, 12.0))
+                .child(block(value, 38.0))
+                .child(block(120.0, 12.0))
+                .child(block(note, 16.0))
         };
         // A card with its header label and one body block that fills the rest.
         let panel = |title: f32| {
-            card(t).p(px(16.0)).flex().flex_col().gap(px(12.0)).child(block(title, 12.0)).child(div().flex_1().min_h(px(0.0)).rounded(px(R_CHIP)).bg(hex(t.surface_hi)))
+            card(t)
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(block(title, 12.0))
+                .child(div().flex_1().min_h(px(0.0)).rounded(px(R_CHIP)).bg(hex(t.surface_hi)))
         };
         let rows = || {
             let mut list = div().flex().flex_col().flex_1().min_h(px(0.0)).gap(px(12.0)).overflow_hidden();
@@ -1449,15 +1515,27 @@ impl Dashboard {
             .min_h(px(0.0))
             .p(px(16.0))
             .gap(px(16.0))
-            .child(div().flex().flex_none().gap(px(16.0)).child(kpi(48.0, 180.0)).child(kpi(96.0, 200.0)).child(kpi(48.0, 120.0)).child(kpi(72.0, 160.0)))
             .child(
                 div()
                     .flex()
                     .flex_none()
-                    .h(px(self.chart_h))
                     .gap(px(16.0))
-                    .child(panel(120.0).flex_1())
-                    .child(div().flex().flex_col().flex_none().w(px(360.0)).gap(px(16.0)).child(panel(80.0).flex_1().min_h(px(0.0))).child(panel(96.0).flex_1().min_h(px(0.0)))),
+                    .child(kpi(48.0, 180.0))
+                    .child(kpi(96.0, 200.0))
+                    .child(kpi(48.0, 120.0))
+                    .child(kpi(72.0, 160.0)),
+            )
+            .child(
+                div().flex().flex_none().h(px(self.chart_h)).gap(px(16.0)).child(panel(120.0).flex_1()).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w(px(360.0))
+                        .gap(px(16.0))
+                        .child(panel(80.0).flex_1().min_h(px(0.0)))
+                        .child(panel(96.0).flex_1().min_h(px(0.0))),
+                ),
             )
             .child(
                 div()
@@ -1466,7 +1544,18 @@ impl Dashboard {
                     .min_h(px(0.0))
                     .gap(px(16.0))
                     .child(card(t).flex_1().p(px(16.0)).flex().flex_col().gap(px(12.0)).child(block(64.0, 12.0)).child(rows()))
-                    .child(card(t).flex_none().w(px(360.0)).p(px(16.0)).flex().flex_col().gap(px(12.0)).child(block(120.0, 12.0)).child(block(328.0, 110.0)).child(rows())),
+                    .child(
+                        card(t)
+                            .flex_none()
+                            .w(px(360.0))
+                            .p(px(16.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(block(120.0, 12.0))
+                            .child(block(328.0, 110.0))
+                            .child(rows()),
+                    ),
             )
     }
 
@@ -1480,7 +1569,13 @@ impl Dashboard {
                 .flex_col()
                 .gap(px(12.0))
                 .child(label("Feed unavailable", t.accent_text))
-                .child(div().font_family(SANS).text_size(px(T_TITLE)).text_color(hex(t.text)).child("No earthquake data yet. The USGS feed could not be reached and there is no saved copy."))
+                .child(
+                    div()
+                        .font_family(SANS)
+                        .text_size(px(T_TITLE))
+                        .text_color(hex(t.text))
+                        .child("No earthquake data yet. The USGS feed could not be reached and there is no saved copy."),
+                )
                 .child(mono(err.to_string(), t.muted))
                 .child(
                     tab_stop(div().id("retry"), t)
@@ -1495,7 +1590,8 @@ impl Dashboard {
                         .cursor_pointer()
                         .child(label("Try again", t.bg))
                         .on_click(cx.listener(|d, _, _, cx| {
-                            d.loading = true;
+                            // A fixture has nothing to fetch again.
+                            d.loading = !d.fixture;
                             d.refresh(cx);
                             cx.notify();
                         })),
@@ -1509,6 +1605,7 @@ impl Render for Dashboard {
         let t = self.t;
         let viewport = window.viewport_size();
         self.compact = f32::from(viewport.width) < 1360.0;
+        self.narrow = f32::from(viewport.width) < 1180.0;
         // Set again by the selected row's button if it is painted this frame.
         self.menu_anchor.set(None);
         self.chart_h = (336.0 - (920.0 - f32::from(viewport.height)) * 0.5).clamp(256.0, 336.0);
@@ -1526,6 +1623,7 @@ impl Render for Dashboard {
         let content: Div = if self.quakes.is_empty() {
             match (&self.last_error, self.loading) {
                 (Some(err), false) => self.error_panel(&err.clone(), cx),
+                (None, false) => div().flex().flex_1().items_center().justify_center().child(label("The feed holds no events", t.muted)),
                 _ => self.skeleton(),
             }
         } else {
@@ -1554,8 +1652,12 @@ impl Render for Dashboard {
             .on_action(cx.listener(|d, _: &SelectNext, _, cx| if d.menu.is_some() { d.menu_step(1, cx) } else { d.select_step(1, cx) }))
             .on_action(cx.listener(|d, _: &OpenSelected, window, cx| {
                 // Enter on a focused button must click that button, not open a row.
-                if let (true, Some(ix)) = (d.menu.is_some(), d.menu_ix) {
-                    d.menu_activate(ix, cx)
+                if d.menu.is_some() {
+                    // Never fall through to the selected row: the menu may belong to another one.
+                    match d.menu_ix {
+                        Some(ix) => d.menu_activate(ix, cx),
+                        None => d.menu_step(1, cx),
+                    }
                 } else if d.focus.is_focused(window) {
                     d.open_selected(cx)
                 } else {
